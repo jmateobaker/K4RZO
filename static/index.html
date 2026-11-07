@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>SSTV Transmit Console</title>
+    <link href="/static/cropper.min.css" rel="stylesheet">
+    <script src="/static/cropper.min.js"></script>
+    <link rel="stylesheet" href="/static/style.css?v=2">
+</head>
+<body>
+    <div class="tab-nav">
+        <button class="tab-btn active" data-target="transmit-tab">Transmitter</button>
+        <button class="tab-btn" data-target="listen-tab">Listener</button>
+    </div>
+
+    <div id="transmit-tab" class="tab-content active">
+        <div class="container">
+            <div class="controls">
+                <h2>SSTV Console</h2>
+                <div>
+                    <label>Load Image:</label>
+                    <input type="file" id="imageUpload" accept="image/*">
+                </div>
+                <div>
+                    <label>SSTV Mode:</label>
+                    <select id="sstvMode">
+                        <option value="martinm1">Martin M1 (320x256)</option>
+                        <option value="martinm2">Martin M2 (160x256)</option>
+                        <option value="scotties1">Scottie S1 (320x256)</option>
+                        <option value="scotties2">Scottie S2 (160x256)</option>
+                        <option value="scottiedx">Scottie DX (320x256)</option>
+                        <option value="robot36">Robot 36 (320x240)</option>
+                        <option value="robot8bw">Robot 8 BW (160x120)</option>
+                        <option value="robot24bw">Robot 24 BW (320x240)</option>
+                        <option value="pasokonp3">Pasokon P3 (320x496)</option>
+                        <option value="pasokonp5">Pasokon P5 (640x496)</option>
+                        <option value="pasokonp7">Pasokon P7 (640x496)</option>
+                        <option value="pd90">PD-90 (320x256)</option>
+                        <option value="pd120">PD-120 (640x480)</option>
+                        <option value="pd160">PD-160 (512x384)</option>
+                        <option value="pd180">PD-180 (640x480)</option>
+                        <option value="pd240">PD-240 (640x480)</option>
+                        <option value="pd290">PD-290 (800x616)</option>
+                        <option value="wraasesc2120">Wraase SC-2120 (320x256)</option>
+                        <option value="wraasesc2180">Wraase SC-2180 (512x256)</option>
+                    </select>
+                </div>
+
+                <div style="display: flex; gap: 10px;">
+                    <div style="flex: 1;">
+                        <label>Top Bar Size:</label>
+                        <input type="range" id="topBarSize" min="12" max="50" step="2" value="24" style="padding: 0;">
+                    </div>
+                    <div style="flex: 1;">
+                        <label>Bottom Bar Size:</label>
+                        <input type="range" id="bottomBarSize" min="12" max="50" step="2" value="24" style="padding: 0;">
+                    </div>
+                </div>
+                
+                <div>
+                    <label>Callsigns (Theirs / Yours):</label>
+                    <div style="display: flex; gap: 5px; align-items: center;">
+                        <input type="color" id="callColor" value="#ffffff" style="width: 40px; cursor: pointer; padding: 2px;" title="Text Color">
+                        <input type="text" id="theirCall" placeholder="Theirs (Optional)" style="flex: 1;">
+                        <span style="font-weight: bold; color: #aaa;">de</span>
+                        <input type="text" id="myCall" value="K4RZO" placeholder="Yours" style="flex: 1;">
+                    </div>
+                </div>
+                
+                <div>
+                    <label>Message:</label>
+                    <div style="display: flex; gap: 5px;">
+                        <input type="color" id="msgColor" value="#ffff00" style="width: 40px; cursor: pointer; padding: 2px;">
+                        <input type="text" id="message" value="CQ CQ SSTV" style="flex: 1;">
+                    </div>
+                </div>
+                <div class="section-divider">
+                    <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 5px;">
+                        <label style="margin-bottom: 0;">Bottom Bar Elements:</label>
+                        <input type="color" id="btmColor" value="#ffffff" style="width: 40px; cursor: pointer; padding: 2px;" title="Bottom Text Color">
+                    </div>
+
+                    <div style="display: flex; gap: 10px;">
+                        
+                        <div style="display: flex; flex-direction: column; gap: 5px; flex: 2;">
+                            <input type="text" id="bottomMessage" placeholder="Message (e.g., 73!)">
+                            <button id="fillRigMsgBtn" class="btn-blue" style="margin-top: 0;">Fill Rig Info</button>
+                        </div>
+
+                        <div style="display: flex; flex-direction: column; gap: 5px; flex: 1;">
+                            <input type="text" id="gridOverride" placeholder="Grid" maxlength="6">
+                            <button id="getLocationBtn" class="btn-blue" style="margin-top: 0;">Auto-Fill GPS</button>
+                        </div>
+
+                        <div style="display: flex; flex-direction: column; gap: 5px; flex: 1;">
+                            <input type="text" id="powerLevel" placeholder="Power">
+                            <button id="pollPowerBtn" class="btn-blue" style="margin-top: 0;">Poll TX Power</button>
+                        </div>
+
+                    </div>
+                    <p id="locationStatus" style="font-size: 0.8em; color: #aaa; margin: 5px 0 0 0;"></p>
+                </div>
+
+                <div class="section-divider">
+                    <label style="display: flex; align-items: center; gap: 10px;">
+                        <input type="checkbox" id="useOverlay" style="width: auto;"> Add Reply Overlay (PiP)
+                    </label>
+                    <div id="overlayControls" style="display: none; margin-top: 10px; flex-direction: column; gap: 10px;">
+                        <div>
+                            <label>Received Image:</label>
+                            <input type="file" id="overlayUpload" accept="image/*">
+                        </div>
+                        
+                        <div>
+                            <label>PiP Size (10% to 50%):</label>
+                            <input type="range" id="pipSize" min="0.10" max="0.50" step="0.05" value="0.30" style="padding: 0;">
+                        </div>
+
+                        <div>
+                            <label>RSV Report (R-S-V):</label>
+                            <div style="display: flex; gap: 5px;">
+                                <input type="color" id="rsvColor" value="#ffff00" style="width: 40px; cursor: pointer; padding: 2px;" title="RSV Text Color">
+                                <select id="rsvR"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5" selected>5</option></select>
+                                <select id="rsvS"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9" selected>9</option></select>
+                                <select id="rsvV"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5" selected>5</option></select>
+                            </div>
+                        </div>
+                        
+                        <div>
+                            <label>RSV Text Position:</label>
+                            <select id="rsvPosition">
+                                <option value="below">Below Image</option>
+                                <option value="above">Above Image</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+                <div style="display: flex; gap: 10px; margin-top: 10px;">
+                    <button id="transmitBtn" disabled style="flex: 2;">TRANSMIT IMAGE</button>
+                    <button id="cancelBtn" disabled style="flex: 1; background-color: #555;">CANCEL</button>
+                </div>
+                <p id="statusMsg" style="color: #4caf50; font-weight: bold; text-align: center;"></p>
+            </div>
+
+            <div class="right-column">
+                <div class="visual-panel" id="cropWorkspace">
+                    <h3>Preview (Position & Crop)</h3>
+                    <div id="cropPlaceholder" style="width: 100%; height: 256px; background: #222; display: flex; align-items: center; justify-content: center; color: #555; font-weight: bold; font-size: 20px;">
+                        WAITING FOR SOURCE IMAGE
+                    </div>
+                    <div style="width: 100%; max-height: 400px; display: flex; justify-content: center;">
+                        <img id="cropperImage" style="max-width: 100%; max-height: 400px; display: none;">
+                    </div>
+                </div>
+                <div class="visual-panel">
+                    <h3>Final SSTV Image</h3>
+                    <canvas id="canvas" width="320" height="256"></canvas>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="listen-tab" class="tab-content">
+        <div class="container">
+            <div class="controls" style="max-width: 600px; margin: 0 auto;">
+                <h2>SSTV Receiver</h2>
+                
+                <div style="display: flex; align-items: center; gap: 15px; margin-bottom: 20px; background: #222; padding: 10px 15px; border-radius: 8px;">
+                    <label style="margin: 0; font-size: 0.9em; color: #aaa;">SIGNAL:</label>
+                    <div style="flex: 1; height: 12px; background: #111; border-radius: 6px; overflow: hidden; box-shadow: inset 0 1px 3px rgba(0,0,0,0.8);">
+                        <div id="rxVuMeter" style="width: 0%; height: 100%; background: #4caf50; transition: width 0.05s linear, background-color 0.1s;"></div>
+                    </div>
+                </div>
+
+                <div style="background: #111; padding: 20px; border-radius: 8px; border: 1px solid #444; text-align: center;">
+                    <div style="display: flex; justify-content: space-between; margin-bottom: 10px; border-bottom: 1px solid #333; padding-bottom: 5px;">
+                        <span id="rxModeText" style="color: #aaa; font-weight: bold;">MODE: ---</span>
+                        <span id="rxSyncStatus" style="color: #f44336; font-weight: bold;">IDLE</span>
+                    </div>
+                    
+                    <canvas id="rxCanvas" width="320" height="256" style="background: #222; max-width: 100%; height: auto; border: 1px solid #000; box-shadow: 0 4px 8px rgba(0,0,0,0.5);"></canvas>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/script.js?v=16"></script>
+</body>
+</html>
