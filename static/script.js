@@ -48,6 +48,7 @@ let wipeAnimationId = null;
 
 // --- TAB NAVIGATION LOGIC ---
 let audioPollInterval = null; // Track the polling loop
+let renderedLineCount = 0;    // Track how many RX scanlines are currently drawn on canvas
 
 document.querySelectorAll('.tab-btn').forEach(button => {
     button.addEventListener('click', () => {
@@ -86,21 +87,28 @@ document.querySelectorAll('.tab-btn').forEach(button => {
                     else if (data.state === "SYNCING") statusEl.style.color = "#ffeb3b";
                     else statusEl.style.color = "#f44336";
 
-                    // --- NEW: Draw the Image ---
-                    if (data.state === "RECEIVING") {
+                    if (data.lines_count > renderedLineCount) {
                         const imgRes = await fetch('/rx_image_data');
                         const imgData = await imgRes.json();
                         
                         if (imgData.lines && imgData.lines.length > 0) {
                             const rxCanvas = document.getElementById('rxCanvas');
+                            const width = data.width || imgData.lines[0].length;
+                            const height = data.height || 256;
+
+                            // Dynamically resize canvas if mode dimensions changed (e.g. PD 120 or Robot 36)
+                            if (rxCanvas.width !== width || rxCanvas.height !== height) {
+                                rxCanvas.width = width;
+                                rxCanvas.height = height;
+                            }
+
                             const rxCtx = rxCanvas.getContext('2d');
-                            const img = rxCtx.createImageData(320, 256);
+                            const img = rxCtx.createImageData(width, height);
                             
-                            // Map the Python RGB arrays directly to the Canvas ImageData buffer
-                            for (let y = 0; y < imgData.lines.length; y++) {
-                                for (let x = 0; x < 320; x++) {
+                            for (let y = 0; y < imgData.lines.length && y < height; y++) {
+                                for (let x = 0; x < width; x++) {
                                     const pixel = imgData.lines[y][x];
-                                    const idx = (y * 320 + x) * 4;
+                                    const idx = (y * width + x) * 4;
                                     img.data[idx] = pixel[0];     // Red
                                     img.data[idx+1] = pixel[1];   // Green
                                     img.data[idx+2] = pixel[2];   // Blue
@@ -108,9 +116,36 @@ document.querySelectorAll('.tab-btn').forEach(button => {
                                 }
                             }
                             rxCtx.putImageData(img, 0, 0);
+                            renderedLineCount = imgData.lines.length;
                         }
                     }
 
+                    // Fetch and draw whenever the backend has more lines than the canvas (even if state just flipped to IDLE)
+                    if (data.lines_count > renderedLineCount) {
+                        const imgRes = await fetch('/rx_image_data');
+                        const imgData = await imgRes.json();
+                        
+                        if (imgData.lines && imgData.lines.length > 0) {
+                            const rxCanvas = document.getElementById('rxCanvas');
+                            const rxCtx = rxCanvas.getContext('2d');
+                            const width = imgData.lines[0].length;
+                            const height = rxCanvas.height;
+                            const img = rxCtx.createImageData(width, height);
+                            
+                            for (let y = 0; y < imgData.lines.length; y++) {
+                                for (let x = 0; x < width; x++) {
+                                    const pixel = imgData.lines[y][x];
+                                    const idx = (y * width + x) * 4;
+                                    img.data[idx] = pixel[0];     // Red
+                                    img.data[idx+1] = pixel[1];   // Green
+                                    img.data[idx+2] = pixel[2];   // Blue
+                                    img.data[idx+3] = 255;        // Alpha (Solid)
+                                }
+                            }
+                            rxCtx.putImageData(img, 0, 0);
+                            renderedLineCount = imgData.lines.length;
+                        }
+                    }
                 } catch (err) {}
             }, 50);
         } else {
@@ -121,7 +156,6 @@ document.querySelectorAll('.tab-btn').forEach(button => {
         }
     });
 });
-// ----------------------------
 
 window.addEventListener('DOMContentLoaded', updateSSTVPreview);
 
@@ -563,4 +597,50 @@ cancelBtn.addEventListener('click', async () => {
         alert("Could not communicate with the server to cancel!");
         resetTransmitUI("Cancel failed. Check terminal.", "red");
     }
+});
+
+// --- ONE-CLICK SEND RX IMAGE TO PIP OVERLAY ---
+document.getElementById('useAsPipBtn')?.addEventListener('click', () => {
+    if (renderedLineCount === 0) {
+        alert("No received image on canvas yet!");
+        return;
+    }
+
+    const rxCanvas = document.getElementById('rxCanvas');
+    const dataUrl = rxCanvas.toDataURL('image/png');
+
+    overlayImage = new Image();
+    overlayImage.onload = () => {
+        // Reset PiP coordinates so it snaps cleanly to the bottom-right corner
+        pipX = null;
+        pipY = null;
+
+        // Enable the Reply Overlay checkbox and reveal the RSV controls
+        useOverlayCheckbox.checked = true;
+        document.getElementById('overlayControls').style.display = "flex";
+
+        // Re-render the Transmitter preview canvas with the new PiP
+        updateSSTVPreview();
+
+        // Automatically switch to the Transmitter tab
+        document.querySelector('.tab-btn[data-target="transmit-tab"]')?.click();
+    };
+    overlayImage.src = dataUrl;
+});
+
+// --- ONE-CLICK DOWNLOAD RX IMAGE AS PNG ---
+document.getElementById('downloadRxBtn')?.addEventListener('click', () => {
+    if (renderedLineCount === 0) {
+        alert("No received image on canvas yet!");
+        return;
+    }
+
+    const rxCanvas = document.getElementById('rxCanvas');
+    const link = document.createElement('a');
+    const modeText = document.getElementById('rxModeText').innerText.replace('MODE: ', '').trim().replace(/\s+/g, '_');
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    
+    link.download = `SSTV_RX_${modeText}_${timestamp}.png`;
+    link.href = rxCanvas.toDataURL('image/png');
+    link.click();
 });

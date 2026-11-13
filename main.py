@@ -20,6 +20,7 @@ from collections import deque
 import scipy.io.wavfile as wav
 from scipy.signal import hilbert, butter, filtfilt
 
+
 # ==========================================
 # HARDWARE CONFIGURATION
 # ==========================================
@@ -76,7 +77,6 @@ rx_lines = []              # Holds the decoded RGB pixel data
 # Track how many times in a row we hear the 1900 Hz tone
 leader_tone_count = 0
 
-
 def get_recent_samples(num_samples: int) -> np.ndarray:
     """Safely extracts the last `num_samples` from the chunked audio_fifo."""
     if not audio_fifo:
@@ -114,7 +114,8 @@ def audio_callback(indata, frames, time_info, status):
 
     audio_fifo.append(block)
     
-    if rx_state == "RECEIVING":
+    # Capture continuously during both SYNCING and RECEIVING so zero samples are lost at handoff
+    if rx_state in ("SYNCING", "RECEIVING"):
         rx_audio_chunks.append(block)
 
 
@@ -228,124 +229,298 @@ def demodulate_fm(audio_array, fs=SAMPLE_RATE):
     return instantaneous_frequency
 
 
-def martin1_decoder_loop():
+# --- SSTV RX MODE SPECIFICATIONS ---
+RX_MODE_SPECS = {
+    "Martin 1": {
+        "type": "martin", "width": 320, "height": 256,
+        "sync_t": 0.004862, "porch_t": 0.000572, "chan_t": 0.146432,
+        "line_t": 0.004862 + (0.000572 * 4) + (0.146432 * 3)
+    },
+    "Martin 2": {
+        "type": "martin", "width": 320, "height": 256,
+        "sync_t": 0.004862, "porch_t": 0.000572, "chan_t": 0.073216,
+        "line_t": 0.004862 + (0.000572 * 4) + (0.073216 * 3)
+    },
+    "Scottie 1": {
+        "type": "scottie", "width": 320, "height": 256,
+        "sync_t": 0.009000, "porch_t": 0.001500, "chan_t": 0.138240,
+        "line_t": 0.009000 + (0.001500 * 3) + (0.138240 * 3)
+    },
+    "Scottie 2": {
+        "type": "scottie", "width": 320, "height": 256,
+        "sync_t": 0.009000, "porch_t": 0.001500, "chan_t": 0.088064,
+        "line_t": 0.009000 + (0.001500 * 3) + (0.088064 * 3)
+    },
+    "PD 90": {
+        "type": "pd", "width": 320, "height": 256,
+        "sync_t": 0.020000, "porch_t": 0.002080, "chan_t": 0.170240,
+        "line_t": 0.020000 + 0.002080 + (0.170240 * 4)
+    },
+    "PD 120": {
+        "type": "pd", "width": 640, "height": 496,
+        "sync_t": 0.020000, "porch_t": 0.002080, "chan_t": 0.121600,
+        "line_t": 0.020000 + 0.002080 + (0.121600 * 4)
+    },
+    "Robot 36": {
+        "type": "robot36", "width": 320, "height": 240,
+        "sync_t": 0.009000, "porch_t": 0.003000, "y_t": 0.088000,
+        "sep_t": 0.004500, "c_porch_t": 0.001500, "c_t": 0.044000,
+        "line_t": 0.150000
+    },
+    "Robot 72": {
+        "type": "robot72", "width": 320, "height": 240,
+        "sync_t": 0.009000, "porch_t": 0.003000, "y_t": 0.138000,
+        "sep_t": 0.004500, "c_porch_t": 0.001500, "c_t": 0.069000,
+        "line_t": 0.300000
+    },
+    "Robot 24 BW": {
+        "type": "bw", "width": 320, "height": 240,
+        "sync_t": 0.009000, "porch_t": 0.003000, "y_t": 0.088000,
+        "line_t": 0.100000
+    }
+}
+
+def ycrcb_to_rgb(y_val, ry_val, by_val):
+    """Converts SSTV Y, R-Y (Cr), and B-Y (Cb) arrays (0-255) to RGB (0-255)."""
+    y = y_val.astype(np.float32)
+    cr = ry_val.astype(np.float32) - 128.0
+    cb = by_val.astype(np.float32) - 128.0
+
+    r = np.clip(y + 1.402 * cr, 0, 255).astype(int)
+    g = np.clip(y - 0.344136 * cb - 0.714136 * cr, 0, 255).astype(int)
+    b = np.clip(y + 1.772 * cb, 0, 255).astype(int)
+    return np.stack([r, g, b], axis=-1).tolist()
+
+def sstv_decoder_loop(mode_name: str = None):
     global rx_state, rx_lines, rx_audio_chunks
-    
-    print("\n[>>>] Starting Martin 1 Pixel Decoder (Sub-Sample Soft-Sync PLL)...")
+
+    if mode_name is None:
+        mode_name = rx_detected_mode
+
+    spec = RX_MODE_SPECS[mode_name]
+    mode_type = spec["type"]
+    PIXELS = spec["width"]
+    LINES = spec["height"]
+    SYNC_T = spec["sync_t"]
+    TOTAL_LINE_T = spec["line_t"]
+
+    print(f"\n[>>>] Starting {mode_name} Pixel Decoder ({PIXELS}x{LINES}, Sub-Sample Soft-Sync PLL)...")
     rx_lines = []
-    
-    PIXELS = 320
-    LINES = 256
-    
-    SYNC_T = 0.004862
-    PORCH_T = 0.000572
-    COLOR_T = 0.146432
-    TOTAL_LINE_T = SYNC_T + (PORCH_T * 4) + (COLOR_T * 3)
-    
-    samples_per_pixel = (COLOR_T * SAMPLE_RATE) / PIXELS
+
     samples_per_line = TOTAL_LINE_T * SAMPLE_RATE
-    sync_samples = int(SYNC_T * SAMPLE_RATE) # ~233 samples
-    
-    CHUNK_SAMPLES = int(SAMPLE_RATE * 0.8)
-    exact_read_index = 0.0 
+    sync_samples = int(SYNC_T * SAMPLE_RATE)
+
+    CHUNK_SAMPLES = int(samples_per_line * 1.4) + 2000
+    exact_read_index = 0.0
     first_sync_found = False
-    
-    # Local contiguous buffer assembled from rx_audio_chunks
+
     stream_buf = np.zeros(0, dtype=np.float32)
-    
-    for line_idx in range(LINES):
+    total_cycles = (LINES // 2) if mode_type == "pd" else LINES
+
+    prev_ry = np.full(PIXELS, 128.0)
+    prev_by = np.full(PIXELS, 128.0)
+    scottie_g = np.zeros(PIXELS, dtype=int)
+    scottie_b = np.zeros(PIXELS, dtype=int)
+
+    for cycle_idx in range(total_cycles):
         if rx_state != "RECEIVING":
             break
-            
-        samples_needed = int(exact_read_index) + CHUNK_SAMPLES
-        
-        while len(stream_buf) < samples_needed:
-            if rx_state != "RECEIVING":
-                return
-            if rx_audio_chunks:
-                new_chunks = rx_audio_chunks[:]
-                del rx_audio_chunks[:len(new_chunks)]
-                stream_buf = np.concatenate([stream_buf, *new_chunks])
-            else:
-                time.sleep(0.02)
-        
-        base_idx = int(exact_read_index)
-        frac_offset = exact_read_index - base_idx  # Preserve sub-sample precision
-        
-        chunk = stream_buf[base_idx : base_idx + CHUNK_SAMPLES]
-        freqs = demodulate_fm(chunk, SAMPLE_RATE)
-        
+
         if not first_sync_found:
-            # 1. Cross-correlate across the chunk to find the true first 1200 Hz sync pulse
-            is_sync = (freqs > 1100) & (freqs < 1300)
+            # Wait for 2.2 scanlines so we can verify the sync pulse repeats exactly 1 line later
+            two_line_samples = int(samples_per_line * 2.2) + CHUNK_SAMPLES
+            while len(stream_buf) < int(exact_read_index) + two_line_samples:
+                if rx_state != "RECEIVING":
+                    return
+                if rx_audio_chunks:
+                    new_chunks = rx_audio_chunks[:]
+                    del rx_audio_chunks[:len(new_chunks)]
+                    stream_buf = np.concatenate([stream_buf, *new_chunks])
+                else:
+                    time.sleep(0.02)
+
+            base_idx = int(exact_read_index)
+            init_chunk = stream_buf[base_idx : base_idx + int(samples_per_line * 2.2)]
+            init_freqs = demodulate_fm(init_chunk, SAMPLE_RATE)
+
+            # Strictly match 1200 Hz sync pulses (1100 Hz - 1300 Hz)
+            is_sync = (init_freqs > 1100) & (init_freqs < 1300)
             sync_energy = np.convolve(is_sync.astype(float), np.ones(sync_samples), mode='valid')
-            best_idx = int(np.argmax(sync_energy))
-            
-            if sync_energy[best_idx] > (sync_samples * 0.6):
+
+            # 2-Line Comb Filter: find the pulse that repeats one full scanline later
+            line_step = int(round(samples_per_line))
+            search_limit = int(samples_per_line * 1.05)
+            comb_energy = sync_energy[:search_limit] + sync_energy[line_step : line_step + search_limit]
+            best_idx = int(np.argmax(comb_energy))
+
+            if comb_energy[best_idx] > (sync_samples * 1.0):
                 first_sync_found = True
-                exact_read_index = float(base_idx + best_idx)
-                base_idx = int(exact_read_index)
+                # Anchor read index so the sync pulse sits at offset 50.0 (matching the PLL window)
+                if base_idx + best_idx >= 50:
+                    exact_read_index = float(base_idx + best_idx - 50)
+                    base_idx = int(exact_read_index)
+                    sync_idx = 50.0
+                else:
+                    exact_read_index = 0.0
+                    base_idx = 0
+                    sync_idx = float(best_idx)
                 frac_offset = 0.0
-                
-                # Re-slice from the newly anchored first line start
-                while len(stream_buf) < base_idx + CHUNK_SAMPLES:
-                    if rx_state != "RECEIVING":
-                        return
-                    if rx_audio_chunks:
-                        new_chunks = rx_audio_chunks[:]
-                        del rx_audio_chunks[:len(new_chunks)]
-                        stream_buf = np.concatenate([stream_buf, *new_chunks])
-                    else:
-                        time.sleep(0.02)
-                        
-                chunk = stream_buf[base_idx : base_idx + CHUNK_SAMPLES]
-                freqs = demodulate_fm(chunk, SAMPLE_RATE)
-                sync_idx = 0.0
+                print(f"[>>>] First Sync Locked at sample {best_idx}!")
             else:
                 sync_idx = 0.0
+                frac_offset = 0.0
+
+            chunk = stream_buf[base_idx : base_idx + CHUNK_SAMPLES]
+            freqs = demodulate_fm(chunk, SAMPLE_RATE)
+
         else:
-            # 2. Soft-Sync PLL: Search +/- 30 samples around expected index 50
+            # Subsequent lines: ensure 1 chunk of audio is buffered
+            samples_needed = int(exact_read_index) + CHUNK_SAMPLES
+            while len(stream_buf) < samples_needed:
+                if rx_state != "RECEIVING":
+                    return
+                if rx_audio_chunks:
+                    new_chunks = rx_audio_chunks[:]
+                    del rx_audio_chunks[:len(new_chunks)]
+                    stream_buf = np.concatenate([stream_buf, *new_chunks])
+                else:
+                    time.sleep(0.02)
+
+            base_idx = int(exact_read_index)
+            frac_offset = exact_read_index - base_idx
+
+            chunk = stream_buf[base_idx : base_idx + CHUNK_SAMPLES]
+            freqs = demodulate_fm(chunk, SAMPLE_RATE)
+
+            # Soft-Sync PLL: Search +/- 30 samples around expected index 50
             search_window = freqs[20 : 80 + sync_samples]
             is_sync = (search_window > 1100) & (search_window < 1300)
             sync_energy = np.convolve(is_sync.astype(float), np.ones(sync_samples), mode='valid')
             detected_offset = int(np.argmax(sync_energy)) + 20
-            
-            # Apply gentle 20% proportional correction to prevent horizontal jitter
+
             if sync_energy[detected_offset - 20] > (sync_samples * 0.6):
                 error = detected_offset - (50.0 + frac_offset)
                 sync_idx = 50.0 + frac_offset + (0.2 * error)
             else:
                 sync_idx = 50.0 + frac_offset
-        
-        # Calculate exact floating-point channel start positions
-        g_start = sync_idx + (SYNC_T + PORCH_T) * SAMPLE_RATE
-        b_start = g_start + (COLOR_T + PORCH_T) * SAMPLE_RATE
-        r_start = b_start + (COLOR_T + PORCH_T) * SAMPLE_RATE
-        
-        # Sub-sample linear interpolation for each pixel center
-        p_offsets = (np.arange(PIXELS) + 0.5) * samples_per_pixel
+
         x_indices = np.arange(len(freqs))
-        
-        g_freqs = np.interp(g_start + p_offsets, x_indices, freqs)
-        b_freqs = np.interp(b_start + p_offsets, x_indices, freqs)
-        r_freqs = np.interp(r_start + p_offsets, x_indices, freqs)
-        
-        g = np.clip((g_freqs - 1500.0) / 800.0 * 255.0, 0, 255).astype(int)
-        b = np.clip((b_freqs - 1500.0) / 800.0 * 255.0, 0, 255).astype(int)
-        r = np.clip((r_freqs - 1500.0) / 800.0 * 255.0, 0, 255).astype(int)
-        
-        rx_lines.append(np.stack([r, g, b], axis=-1).tolist())
-        
+
+        def sample_channel(start_sample, duration_sec):
+            spp = (duration_sec * SAMPLE_RATE) / PIXELS
+            offsets = (np.arange(PIXELS) + 0.5) * spp
+            ch_freqs = np.interp(start_sample + offsets, x_indices, freqs)
+            return np.clip((ch_freqs - 1500.0) / 800.0 * 255.0, 0, 255)
+
+        # --- CHANNEL EXTRACTION BY MODE FAMILY ---
+        if mode_type == "martin":
+            PORCH_T = spec["porch_t"]
+            COLOR_T = spec["chan_t"]
+            g_start = sync_idx + (SYNC_T + PORCH_T) * SAMPLE_RATE
+            b_start = g_start + (COLOR_T + PORCH_T) * SAMPLE_RATE
+            r_start = b_start + (COLOR_T + PORCH_T) * SAMPLE_RATE
+
+            g = sample_channel(g_start, COLOR_T).astype(int)
+            b = sample_channel(b_start, COLOR_T).astype(int)
+            r = sample_channel(r_start, COLOR_T).astype(int)
+            rx_lines.append(np.stack([r, g, b], axis=-1).tolist())
+
+        elif mode_type == "scottie":
+            PORCH_T = spec["porch_t"]
+            COLOR_T = spec["chan_t"]
+            r_start = sync_idx + (SYNC_T + PORCH_T) * SAMPLE_RATE
+            g_start = r_start + (COLOR_T + PORCH_T) * SAMPLE_RATE
+            b_start = g_start + (COLOR_T + PORCH_T) * SAMPLE_RATE
+
+            r = sample_channel(r_start, COLOR_T).astype(int)
+            rx_lines.append(np.stack([r, scottie_g, scottie_b], axis=-1).tolist())
+
+            scottie_g = sample_channel(g_start, COLOR_T).astype(int)
+            scottie_b = sample_channel(b_start, COLOR_T).astype(int)
+
+        elif mode_type == "pd":
+            PORCH_T = spec["porch_t"]
+            CHAN_T = spec["chan_t"]
+            y0_start = sync_idx + (SYNC_T + PORCH_T) * SAMPLE_RATE
+            ry_start = y0_start + (CHAN_T * SAMPLE_RATE)
+            by_start = ry_start + (CHAN_T * SAMPLE_RATE)
+            y1_start = by_start + (CHAN_T * SAMPLE_RATE)
+
+            y0 = sample_channel(y0_start, CHAN_T)
+            ry = sample_channel(ry_start, CHAN_T)
+            by = sample_channel(by_start, CHAN_T)
+            y1 = sample_channel(y1_start, CHAN_T)
+
+            rx_lines.append(ycrcb_to_rgb(y0, ry, by))
+            rx_lines.append(ycrcb_to_rgb(y1, ry, by))
+
+        elif mode_type == "robot36":
+            PORCH_T = spec["porch_t"]
+            Y_T = spec["y_t"]
+            SEP_T = spec["sep_t"]
+            C_PORCH_T = spec["c_porch_t"]
+            C_T = spec["c_t"]
+
+            y_start = sync_idx + (SYNC_T + PORCH_T) * SAMPLE_RATE
+            c_start = y_start + (Y_T + SEP_T + C_PORCH_T) * SAMPLE_RATE
+
+            y_val = sample_channel(y_start, Y_T)
+            c_val = sample_channel(c_start, C_T)
+
+            if cycle_idx % 2 == 0:
+                prev_ry = c_val
+            else:
+                prev_by = c_val
+            rx_lines.append(ycrcb_to_rgb(y_val, prev_ry, prev_by))
+
+        elif mode_type == "robot72":
+            PORCH_T = spec["porch_t"]
+            Y_T = spec["y_t"]
+            SEP_T = spec["sep_t"]
+            C_PORCH_T = spec["c_porch_t"]
+            C_T = spec["c_t"]
+
+            y_start = sync_idx + (SYNC_T + PORCH_T) * SAMPLE_RATE
+            ry_start = y_start + (Y_T + SEP_T + C_PORCH_T) * SAMPLE_RATE
+            by_start = ry_start + (C_T + SEP_T + C_PORCH_T) * SAMPLE_RATE
+
+            y_val = sample_channel(y_start, Y_T)
+            ry_val = sample_channel(ry_start, C_T)
+            by_val = sample_channel(by_start, C_T)
+            rx_lines.append(ycrcb_to_rgb(y_val, ry_val, by_val))
+
+        elif mode_type == "bw":
+            PORCH_T = spec["porch_t"]
+            Y_T = spec["y_t"]
+            y_start = sync_idx + (SYNC_T + PORCH_T) * SAMPLE_RATE
+            y_val = sample_channel(y_start, Y_T).astype(int)
+            rx_lines.append(np.stack([y_val, y_val, y_val], axis=-1).tolist())
+
         if first_sync_found:
-            # Advance using base_idx + sync_idx so fractional sub-samples are never truncated
             exact_read_index = base_idx + sync_idx + samples_per_line - 50.0
         else:
             exact_read_index += samples_per_line
-        
-        if line_idx % 16 == 0:
-            print(f"[>>>] Decoded line {line_idx} of {LINES}...")
 
-    print("[>>>] Image Reception Complete!")
+        if len(rx_lines) % 16 == 0:
+            print(f"[>>>] Decoded line {len(rx_lines)} of {LINES}...")
+
+    print(f"[>>>] {rx_detected_mode} Image Reception Complete!")
+
+    # --- AUTO-SAVE DECODED IMAGE TO DISK ---
+    if rx_lines:
+        try:
+            os.makedirs("received_images", exist_ok=True)
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            safe_mode = rx_detected_mode.replace(" ", "_")
+            filename = f"received_images/rx_{safe_mode}_{timestamp}.png"
+
+            img_array = np.array(rx_lines, dtype=np.uint8)
+            rx_img = Image.fromarray(img_array, mode="RGB")
+            rx_img.save(filename)
+            print(f"[+] Saved received image to: {filename}")
+        except Exception as e:
+            print(f"[!] Failed to auto-save received image: {e}")
+
     rx_state = "IDLE"
     rx_audio_chunks.clear()
 
@@ -464,6 +639,9 @@ def vis_detector_loop():
     freq_resolution = SAMPLE_RATE / CHUNK_SIZE
     target_bin = int(TARGET_HZ / freq_resolution)
     
+    samples_per_30ms = int(SAMPLE_RATE * 0.030)  # 1440 samples at 48kHz
+    half_win = int(samples_per_30ms * 0.25)      # Middle 50% window for bit reading
+    
     print("SSTV VIS Detector Thread Active...")
     
     while True:
@@ -485,70 +663,99 @@ def vis_detector_loop():
         if signal_power > (noise_power * 5) and signal_power > 5.0:
             leader_tone_count += 1
             if leader_tone_count >= 3:
+                # Start recording chunks immediately while we wait for VIS bits to arrive
+                rx_audio_chunks.clear()
+                rx_audio_chunks.append(get_recent_samples(int(SAMPLE_RATE * 0.6)))
                 rx_state = "SYNCING"
                 print("\n[>>>] 1900 Hz Leader Tone Locked! Decoding VIS...")
                 
-                # Wait 0.65s (instead of 1.2s) so we don't sleep past the first scanline
+                # Wait 0.65s so the second leader tone and VIS bits arrive in rx_audio_chunks
                 time.sleep(0.65)
                 
-                snap_len = int(SAMPLE_RATE * 1.2)
-                snapshot = get_recent_samples(snap_len)
+                snapshot = np.concatenate(rx_audio_chunks)
+                freqs_raw = demodulate_fm(snapshot, SAMPLE_RATE)
+                # Restore your 50-sample smoothing filter so FM noise spikes don't break detection!
+                freqs = np.convolve(freqs_raw, np.ones(50)/50, mode='same')
                 
-                freqs = demodulate_fm(snapshot, SAMPLE_RATE)
-                freqs = np.convolve(freqs, np.ones(50)/50, mode='same')
-                
+                # Search for the 1900 Hz -> 1200 Hz 30ms VIS Start Bit (skipping the 10ms break)
                 start_bit_idx = -1
                 for i in range(len(freqs) - int(SAMPLE_RATE * 0.1)):
-                    if freqs[i] > 1600 and freqs[i+400] < 1400:
+                    if freqs[i] > 1600 and freqs[i + 400] < 1400:
+                        # A 10ms break returns to 1900 Hz after 480 samples; a 30ms Start Bit stays < 1500 Hz at +20ms
                         future_idx = i + 400 + int(SAMPLE_RATE * 0.020)
                         if freqs[future_idx] < 1500:
                             start_bit_idx = i + 400
                             break
                 
                 if start_bit_idx != -1:
-                    print("[>>>] True Start Bit Found. Reading binary...")
-                    samples_per_30ms = int(SAMPLE_RATE * 0.030)
+                    print(f"[>>>] True Start Bit Found at sample {start_bit_idx}. Reading binary...")
+                    
+                    # Ensure all 10 bit slots (Start + 8 bits + Stop = 300ms) have arrived in rx_audio_chunks
+                    vis_end_idx = start_bit_idx + (samples_per_30ms * 10)
+                    while len(snapshot := np.concatenate(rx_audio_chunks)) < vis_end_idx + int(SAMPLE_RATE * 0.05):
+                        time.sleep(0.02)
+                    
+                    freqs_raw = demodulate_fm(snapshot, SAMPLE_RATE)
+                    freqs = np.convolve(freqs_raw, np.ones(50)/50, mode='same')
+                    
+                    bits = []
+                    bit_confidences = []
                     read_idx = start_bit_idx + int(samples_per_30ms * 1.5)
                     
-                    vis_code = 0
-                    for bit in range(7):
+                    for bit in range(8):
                         if read_idx >= len(freqs):
                             break
-                            
-                        bit_freq = freqs[read_idx]
-                        if bit_freq < 1200:
-                            vis_code |= (1 << bit)
-                            print(f"      Bit {bit}: 1 ({int(bit_freq)} Hz)")
-                        else:
-                            print(f"      Bit {bit}: 0 ({int(bit_freq)} Hz)")
-                            
+                        
+                        win_start = max(0, read_idx - half_win)
+                        win_end = min(len(freqs), read_idx + half_win)
+                        bit_freq = float(np.median(freqs[win_start:win_end]))
+                        
+                        bit_val = 1 if bit_freq < 1200.0 else 0
+                        confidence = abs(bit_freq - 1200.0)
+                        bits.append(bit_val)
+                        bit_confidences.append(confidence)
+                        
+                        label = "Parity" if bit == 7 else f"Bit {bit}"
+                        print(f"      {label}: {bit_val} ({int(bit_freq)} Hz)")
                         read_idx += samples_per_30ms
+                    
+                    vis_code = sum((bits[b] << b) for b in range(min(7, len(bits))))
+                    if len(bits) == 8 and (sum(bits) % 2 != 0):
+                        # Soft single-bit recovery if parity fails
+                        weakest_bit = int(np.argmin(bit_confidences[:7]))
+                        candidate = vis_code ^ (1 << weakest_bit)
+                        if candidate in VIS_MODES:
+                            print(f"[+] Parity recovered bit {weakest_bit}: {vis_code} -> {candidate}")
+                            vis_code = candidate
                     
                     detected = VIS_MODES.get(vis_code, f"Unknown ({vis_code})")
                     print(f"[>>>] VIS Decimal: {vis_code} -> MODE: {detected}")
                     
-                    if detected.startswith("Unknown"):
-                        print("[>>>] VIS Decode Failed. Returning to IDLE.")
-                        rx_state = "IDLE"
-                        leader_tone_count = 0
-                    elif detected == "Martin 1":
+                    if detected in RX_MODE_SPECS:
                         rx_detected_mode = detected
-                        rx_audio_chunks.clear()
                         
-                        # Seed the buffer with the last 0.8s so Line 0's sync pulse is captured
-                        seed_audio = get_recent_samples(int(SAMPLE_RATE * 0.8))
-                        rx_audio_chunks.append(seed_audio)
+                        # Slice rx_audio_chunks starting at the VIS Stop Bit (9 * 30ms after start_bit_idx)
+                        # That way Scanline 0's sync pulse is guaranteed to be right at the start of the buffer!
+                        line0_search_start = max(0, start_bit_idx + int(samples_per_30ms * 9))
+                        full_buf = np.concatenate(rx_audio_chunks)
+                        rx_audio_chunks[:] = [full_buf[line0_search_start:]]
                         
                         rx_state = "RECEIVING"
                         leader_tone_count = 0
-                        threading.Thread(target=martin1_decoder_loop, daemon=True).start()
+                        threading.Thread(
+                            target=sstv_decoder_loop,
+                            args=(detected,),
+                            daemon=True
+                        ).start()
                     else:
-                        print(f"[>>>] Mode {detected} not yet supported! Returning to IDLE.")
+                        print(f"[>>>] Mode {detected} unsupported or VIS failed! Returning to IDLE.")
                         rx_state = "IDLE"
+                        rx_audio_chunks.clear()
                         leader_tone_count = 0
                 else:
                     print("[>>>] VIS Start Bit not found. False alarm. Returning to IDLE.")
                     rx_state = "IDLE"
+                    rx_audio_chunks.clear()
                     leader_tone_count = 0
         else:
             leader_tone_count = 0
@@ -674,10 +881,14 @@ def decode_rolling_buffer():
 @app.get("/rx_status")
 def get_rx_status():
     level_pct = min(100, int(current_audio_level * 300))
+    spec = RX_MODE_SPECS.get(rx_detected_mode, {"width": 320, "height": 256})
     return {
         "level": level_pct,
         "state": rx_state,
-        "mode": rx_detected_mode
+        "mode": rx_detected_mode,
+        "lines_count": len(rx_lines),
+        "width": spec["width"],
+        "height": spec["height"]
     }
 
 
