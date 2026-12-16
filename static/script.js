@@ -11,34 +11,81 @@ const SSTV_MODES = {
     "pasokonp5": { w: 640, h: 496 },
     "pasokonp7": { w: 640, h: 496 },
     "pd90": { w: 320, h: 256 },
-    "pd120": { w: 640, h: 480 },
-    "pd160": { w: 512, h: 384 },
-    "pd180": { w: 640, h: 480 },
-    "pd240": { w: 640, h: 480 },
+    "pd120": { w: 640, h: 496 },
+    "pd160": { w: 512, h: 400 },
+    "pd180": { w: 640, h: 496 },
+    "pd240": { w: 640, h: 496 },
     "pd290": { w: 800, h: 616 },
     "wraasesc2120": { w: 320, h: 256 },
     "wraasesc2180": { w: 512, h: 256 }
 };
 
-// Use separate tracking for the top and bottom heights
+// Cached DOM references
+const dom = {
+    canvas: document.getElementById('canvas'),
+    cropperContainer: document.getElementById('cropperContainer'),
+    cropperImage: document.getElementById('cropperImage'),
+    cropPlaceholder: document.getElementById('cropPlaceholder'),
+    imageUpload: document.getElementById('imageUpload'),
+    sstvMode: document.getElementById('sstvMode'),
+    topBarSize: document.getElementById('topBarSize'),
+    bottomBarSize: document.getElementById('bottomBarSize'),
+    theirCall: document.getElementById('theirCall'),
+    myCall: document.getElementById('myCall'),
+    callColor: document.getElementById('callColor'),
+    message: document.getElementById('message'),
+    msgColor: document.getElementById('msgColor'),
+    btmColor: document.getElementById('btmColor'),
+    bottomMessage: document.getElementById('bottomMessage'),
+    gridOverride: document.getElementById('gridOverride'),
+    powerLevel: document.getElementById('powerLevel'),
+    locationStatus: document.getElementById('locationStatus'),
+    useOverlay: document.getElementById('useOverlay'),
+    overlayControls: document.getElementById('overlayControls'),
+    overlayUpload: document.getElementById('overlayUpload'),
+    pipSize: document.getElementById('pipSize'),
+    rsvR: document.getElementById('rsvR'),
+    rsvS: document.getElementById('rsvS'),
+    rsvV: document.getElementById('rsvV'),
+    rsvPosition: document.getElementById('rsvPosition'),
+    rsvColor: document.getElementById('rsvColor'),
+    transmitBtn: document.getElementById('transmitBtn'),
+    cancelBtn: document.getElementById('cancelBtn'),
+    statusMsg: document.getElementById('statusMsg'),
+    rxVuMeter: document.getElementById('rxVuMeter'),
+    rxModeText: document.getElementById('rxModeText'),
+    rxSyncStatus: document.getElementById('rxSyncStatus'),
+    rxCanvas: document.getElementById('rxCanvas'),
+    useAsPipBtn: document.getElementById('useAsPipBtn'),
+    downloadRxBtn: document.getElementById('downloadRxBtn'),
+    getLocationBtn: document.getElementById('getLocationBtn'),
+    fillRigMsgBtn: document.getElementById('fillRigMsgBtn'),
+    pollPowerBtn: document.getElementById('pollPowerBtn'),
+};
+
+const ctx = dom.canvas.getContext('2d');
+const rxCtx = dom.rxCanvas.getContext('2d');
+
+// Separate tracking for top and bottom bar heights
 let TOP_BAR = 24;
 let BTM_BAR = 24;
 
 let cropper = null;
-let locationText = "Location: Unknown";
+let cropperCanvasEl = null;
+let cropperImageEl = null;
+let cropperSelection = null;
+let cachedCroppedCanvas = null;
+let cropRenderToken = 0;
+let pendingCropPromise = null;
+let isClampingSelection = false;
+
 let overlayImage = null;
 let pipX = null, pipY = null, pipWidth = 0, pipHeight = 0;
 let isDraggingPiP = false, dragOffsetX = 0, dragOffsetY = 0;
+let statusPollTimeout = null;
+let statusMsgClearTimeout = null;
 
-const canvas = document.getElementById('canvas');
-const ctx = canvas.getContext('2d');
-const cropperImage = document.getElementById('cropperImage');
-const transmitBtn = document.getElementById('transmitBtn');
-const cancelBtn = document.getElementById('cancelBtn');
-const useOverlayCheckbox = document.getElementById('useOverlay');
-let statusPollInterval = null;
-
-// --- ANIMATION VARIABLES ---
+// --- TX WIPE ANIMATION VARIABLES ---
 const offscreenCanvas = document.createElement('canvas');
 const offscreenCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
 const dimCanvas = document.createElement('canvas');
@@ -46,165 +93,343 @@ const dimCtx = dimCanvas.getContext('2d', { willReadFrequently: true });
 let animProgress = 0, animTargetProgress = 0;
 let wipeAnimationId = null;
 
-// --- TAB NAVIGATION LOGIC ---
-let audioPollInterval = null; // Track the polling loop
-let renderedLineCount = 0;    // Track how many RX scanlines are currently drawn on canvas
+// --- RX WEBSOCKET & CANVAS STATE ---
+let rxSocket = null;
+let rxReconnectTimeout = null;
+let listenTabActive = false;
+let currentRxImageId = -1;
+let renderedLineCount = 0;
+let rxImageData = null;
 
+function ensureRxBuffer(width, height, forceReset = false) {
+    if (forceReset || !rxImageData || dom.rxCanvas.width !== width || dom.rxCanvas.height !== height) {
+        dom.rxCanvas.width = width;
+        dom.rxCanvas.height = height;
+        rxImageData = rxCtx.createImageData(width, height);
+        rxCtx.clearRect(0, 0, width, height);
+        renderedLineCount = 0;
+    }
+}
+
+function handleRxMessage(data) {
+    // Update VU meter
+    const level = data.level || 0;
+    dom.rxVuMeter.style.width = level + '%';
+    if (level > 85) dom.rxVuMeter.style.background = '#f44336';
+    else if (level > 60) dom.rxVuMeter.style.background = '#ffeb3b';
+    else dom.rxVuMeter.style.background = '#4caf50';
+
+    // Update mode & sync status
+    dom.rxModeText.innerText = `MODE: ${(data.mode || '---').toUpperCase()}`;
+    dom.rxSyncStatus.innerText = data.state || 'IDLE';
+    if (data.state === 'RECEIVING') dom.rxSyncStatus.style.color = '#4caf50';
+    else if (data.state === 'SYNCING') dom.rxSyncStatus.style.color = '#ffeb3b';
+    else dom.rxSyncStatus.style.color = '#f44336';
+
+    const width = data.width || 320;
+    const height = data.height || 256;
+    const isNewImage = Boolean(data.reset) || (data.image_id !== undefined && data.image_id !== currentRxImageId);
+
+    if (isNewImage) {
+        currentRxImageId = data.image_id;
+        ensureRxBuffer(width, height, true);
+    }
+
+    if (data.rgb_b64 && data.new_lines_count > 0) {
+        ensureRxBuffer(width, height, false);
+
+        const binary = atob(data.rgb_b64);
+        const startLine = data.start_line || 0;
+        const newLines = data.new_lines_count;
+        const dst = rxImageData.data;
+
+        let srcIdx = 0;
+        for (let row = 0; row < newLines; row++) {
+            const y = startLine + row;
+            if (y >= height) break;
+            let dstIdx = y * width * 4;
+            for (let x = 0; x < width; x++) {
+                dst[dstIdx] = binary.charCodeAt(srcIdx++);
+                dst[dstIdx + 1] = binary.charCodeAt(srcIdx++);
+                dst[dstIdx + 2] = binary.charCodeAt(srcIdx++);
+                dst[dstIdx + 3] = 255;
+                dstIdx += 4;
+            }
+        }
+
+        // Paint only the dirty rectangle of newly arrived scanlines
+        const rowsToDraw = Math.min(newLines, height - startLine);
+        if (rowsToDraw > 0) {
+            rxCtx.putImageData(rxImageData, 0, 0, 0, startLine, width, rowsToDraw);
+        }
+        renderedLineCount = Math.max(renderedLineCount, data.lines_count || (startLine + rowsToDraw));
+    }
+}
+
+function connectRxWebSocket() {
+    if (rxReconnectTimeout) {
+        clearTimeout(rxReconnectTimeout);
+        rxReconnectTimeout = null;
+    }
+    if (rxSocket && (rxSocket.readyState === WebSocket.OPEN || rxSocket.readyState === WebSocket.CONNECTING)) {
+        return;
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/rx`);
+    rxSocket = ws;
+
+    ws.onmessage = (event) => {
+        try {
+            handleRxMessage(JSON.parse(event.data));
+        } catch (err) {
+            console.error('Failed to process RX WebSocket message:', err);
+        }
+    };
+
+    ws.onclose = () => {
+        if (rxSocket === ws) rxSocket = null;
+        if (listenTabActive) {
+            rxReconnectTimeout = setTimeout(connectRxWebSocket, 1000);
+        }
+    };
+
+    ws.onerror = () => {
+        ws.close();
+    };
+}
+
+function disconnectRxWebSocket() {
+    if (rxReconnectTimeout) {
+        clearTimeout(rxReconnectTimeout);
+        rxReconnectTimeout = null;
+    }
+    if (rxSocket) {
+        const ws = rxSocket;
+        rxSocket = null;
+        ws.close();
+    }
+}
+
+// --- TAB NAVIGATION LOGIC ---
 document.querySelectorAll('.tab-btn').forEach(button => {
     button.addEventListener('click', () => {
-        // Remove active class from all buttons and tab contents
         document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
         document.querySelectorAll('.tab-content').forEach(tab => tab.classList.remove('active'));
-        
-        // Add active class to the clicked button and its target tab
+
         button.classList.add('active');
         const targetTab = button.getAttribute('data-target');
         document.getElementById(targetTab).classList.add('active');
 
-        // --- UPDATED: RX Status & VU Polling ---
         if (targetTab === 'listen-tab') {
-            if (audioPollInterval) clearInterval(audioPollInterval);
-            
-            // Poll at 20fps for a responsive VU meter
-            audioPollInterval = setInterval(async () => {
-                try {
-                    const res = await fetch('/rx_status');
-                    const data = await res.json();
-                    
-                    // Update VU Meter
-                    const bar = document.getElementById('rxVuMeter');
-                    bar.style.width = data.level + '%';
-                    if (data.level > 85) bar.style.background = '#f44336';
-                    else if (data.level > 60) bar.style.background = '#ffeb3b';
-                    else bar.style.background = '#4caf50';
-
-                    // Update Status Text
-                    document.getElementById('rxModeText').innerText = `MODE: ${data.mode.toUpperCase()}`;
-                    const statusEl = document.getElementById('rxSyncStatus');
-                    statusEl.innerText = data.state;
-                    
-                    if (data.state === "RECEIVING") statusEl.style.color = "#4caf50";
-                    else if (data.state === "SYNCING") statusEl.style.color = "#ffeb3b";
-                    else statusEl.style.color = "#f44336";
-
-                    if (data.lines_count > renderedLineCount) {
-                        const imgRes = await fetch('/rx_image_data');
-                        const imgData = await imgRes.json();
-                        
-                        if (imgData.lines && imgData.lines.length > 0) {
-                            const rxCanvas = document.getElementById('rxCanvas');
-                            const width = data.width || imgData.lines[0].length;
-                            const height = data.height || 256;
-
-                            // Dynamically resize canvas if mode dimensions changed (e.g. PD 120 or Robot 36)
-                            if (rxCanvas.width !== width || rxCanvas.height !== height) {
-                                rxCanvas.width = width;
-                                rxCanvas.height = height;
-                            }
-
-                            const rxCtx = rxCanvas.getContext('2d');
-                            const img = rxCtx.createImageData(width, height);
-                            
-                            for (let y = 0; y < imgData.lines.length && y < height; y++) {
-                                for (let x = 0; x < width; x++) {
-                                    const pixel = imgData.lines[y][x];
-                                    const idx = (y * width + x) * 4;
-                                    img.data[idx] = pixel[0];     // Red
-                                    img.data[idx+1] = pixel[1];   // Green
-                                    img.data[idx+2] = pixel[2];   // Blue
-                                    img.data[idx+3] = 255;        // Alpha (Solid)
-                                }
-                            }
-                            rxCtx.putImageData(img, 0, 0);
-                            renderedLineCount = imgData.lines.length;
-                        }
-                    }
-
-                    // Fetch and draw whenever the backend has more lines than the canvas (even if state just flipped to IDLE)
-                    if (data.lines_count > renderedLineCount) {
-                        const imgRes = await fetch('/rx_image_data');
-                        const imgData = await imgRes.json();
-                        
-                        if (imgData.lines && imgData.lines.length > 0) {
-                            const rxCanvas = document.getElementById('rxCanvas');
-                            const rxCtx = rxCanvas.getContext('2d');
-                            const width = imgData.lines[0].length;
-                            const height = rxCanvas.height;
-                            const img = rxCtx.createImageData(width, height);
-                            
-                            for (let y = 0; y < imgData.lines.length; y++) {
-                                for (let x = 0; x < width; x++) {
-                                    const pixel = imgData.lines[y][x];
-                                    const idx = (y * width + x) * 4;
-                                    img.data[idx] = pixel[0];     // Red
-                                    img.data[idx+1] = pixel[1];   // Green
-                                    img.data[idx+2] = pixel[2];   // Blue
-                                    img.data[idx+3] = 255;        // Alpha (Solid)
-                                }
-                            }
-                            rxCtx.putImageData(img, 0, 0);
-                            renderedLineCount = imgData.lines.length;
-                        }
-                    }
-                } catch (err) {}
-            }, 50);
+            listenTabActive = true;
+            connectRxWebSocket();
         } else {
-            if (audioPollInterval) {
-                clearInterval(audioPollInterval);
-                audioPollInterval = null;
-            }
+            listenTabActive = false;
+            disconnectRxWebSocket();
         }
     });
 });
 
 window.addEventListener('DOMContentLoaded', updateSSTVPreview);
 
-document.getElementById('imageUpload').addEventListener('change', (e) => {
+function getTargetAspectRatio() {
+    const mode = dom.sstvMode.value;
+    const innerH = Math.max(1, SSTV_MODES[mode].h - (TOP_BAR + BTM_BAR));
+    return SSTV_MODES[mode].w / innerH;
+}
+
+function clampSelectionToImage(detail, canvasEl, imageEl, aspectRatio) {
+    const canvasRect = canvasEl.getBoundingClientRect();
+    const imgRect = imageEl.getBoundingClientRect();
+    if (imgRect.width <= 1 || imgRect.height <= 1) return null;
+
+    const minX = Math.ceil(imgRect.left - canvasRect.left);
+    const minY = Math.ceil(imgRect.top - canvasRect.top);
+    const maxX = Math.floor(imgRect.right - canvasRect.left);
+    const maxY = Math.floor(imgRect.bottom - canvasRect.top);
+    const maxW = Math.max(1, maxX - minX);
+    const maxH = Math.max(1, maxY - minY);
+
+    let { x, y, width, height } = detail;
+    if (width <= 0 || height <= 0) return null;
+
+    // Fit within image bounds while preserving SSTV aspect ratio
+    if (width > maxW || height > maxH) {
+        if (maxW / maxH > aspectRatio) {
+            height = maxH;
+            width = height * aspectRatio;
+        } else {
+            width = maxW;
+            height = width / aspectRatio;
+        }
+    }
+
+    if (x < minX) x = minX;
+    if (y < minY) y = minY;
+    if (x + width > maxX) x = maxX - width;
+    if (y + height > maxY) y = maxY - height;
+
+    const eps = 1.0;
+    const changed =
+        Math.abs(x - detail.x) > eps ||
+        Math.abs(y - detail.y) > eps ||
+        Math.abs(width - detail.width) > eps ||
+        Math.abs(height - detail.height) > eps;
+
+    return changed ? { x, y, width, height } : null;
+}
+
+function refreshCroppedCanvas() {
+    if (!cropperSelection || cropperSelection.width <= 0 || cropperSelection.height <= 0) {
+        return Promise.resolve();
+    }
+
+    const mode = dom.sstvMode.value;
+    const targetW = SSTV_MODES[mode].w;
+    const innerH = Math.max(1, SSTV_MODES[mode].h - (TOP_BAR + BTM_BAR));
+    const token = ++cropRenderToken;
+
+    const promise = cropperSelection.$toCanvas({ width: targetW, height: innerH })
+        .then((canvasEl) => {
+            if (token !== cropRenderToken) return;
+            cachedCroppedCanvas = canvasEl;
+            updateSSTVPreview();
+        })
+        .catch((err) => {
+            console.error('Failed to render cropped canvas:', err);
+        });
+
+    pendingCropPromise = promise;
+    return promise;
+}
+
+function initCropperV2(imageDataUrl) {
+    if (cropper) {
+        cropper.destroy();
+        cropper = null;
+        cropperCanvasEl = null;
+        cropperImageEl = null;
+        cropperSelection = null;
+    }
+
+    cachedCroppedCanvas = null;
+    pendingCropPromise = null;
+    dom.cropPlaceholder.style.display = 'none';
+    dom.cropperContainer.style.display = 'block';
+    dom.cropperImage.src = imageDataUrl;
+
+    const aspectRatio = getTargetAspectRatio();
+    const CropperClass = window.Cropper.default || window.Cropper.Cropper || window.Cropper;
+
+    // Image is locked in place (no translatable/scalable/rotatable/skewable) and zooming is disabled
+    cropper = new CropperClass(dom.cropperImage, {
+        container: dom.cropperContainer,
+        template: `
+            <cropper-canvas background scale-step="0">
+                <cropper-image initial-center-size="contain"></cropper-image>
+                <cropper-shade hidden></cropper-shade>
+                <cropper-handle action="select" plain></cropper-handle>
+                <cropper-selection initial-coverage="0.8" aspect-ratio="${aspectRatio}" movable resizable outlined>
+                    <cropper-grid role="grid" bordered covered></cropper-grid>
+                    <cropper-crosshair centered></cropper-crosshair>
+                    <cropper-handle action="move" theme-color="rgba(255, 255, 255, 0.35)"></cropper-handle>
+                    <cropper-handle action="n-resize"></cropper-handle>
+                    <cropper-handle action="e-resize"></cropper-handle>
+                    <cropper-handle action="s-resize"></cropper-handle>
+                    <cropper-handle action="w-resize"></cropper-handle>
+                    <cropper-handle action="ne-resize"></cropper-handle>
+                    <cropper-handle action="nw-resize"></cropper-handle>
+                    <cropper-handle action="se-resize"></cropper-handle>
+                    <cropper-handle action="sw-resize"></cropper-handle>
+                </cropper-selection>
+            </cropper-canvas>
+        `
+    });
+
+    cropperCanvasEl = cropper.getCropperCanvas();
+    cropperImageEl = cropper.getCropperImage();
+    cropperSelection = cropper.getCropperSelection();
+
+    cropperSelection.addEventListener('change', (event) => {
+        if (!cropperCanvasEl || !cropperImageEl) return;
+
+        if (!isClampingSelection) {
+            const clamped = clampSelectionToImage(
+                event.detail,
+                cropperCanvasEl,
+                cropperImageEl,
+                getTargetAspectRatio()
+            );
+            if (clamped) {
+                event.preventDefault();
+                isClampingSelection = true;
+                queueMicrotask(() => {
+                    try {
+                        cropperSelection.$change(clamped.x, clamped.y, clamped.width, clamped.height);
+                    } finally {
+                        isClampingSelection = false;
+                    }
+                });
+                return;
+            }
+        }
+
+        // Wait until CropperSelection finishes committing event.detail to its properties
+        queueMicrotask(() => refreshCroppedCanvas());
+    });
+
+    // Guarantee initial preview renders once image & initial selection are ready
+    cropperImageEl.$ready().then(() => {
+        queueMicrotask(() => refreshCroppedCanvas());
+    });
+}
+
+window.addEventListener('resize', () => {
+    if (cropperImageEl && cropperSelection) {
+        cropperImageEl.$center('contain');
+        cropperSelection.$initSelection(true, true);
+    }
+});
+
+dom.imageUpload.addEventListener('change', (e) => {
     const file = e.target.files[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = (event) => {
-        document.getElementById('cropPlaceholder').style.display = "none";
-        cropperImage.style.display = "block";
-        cropperImage.src = event.target.result;
-        if (cropper) cropper.destroy();
-
-        const mode = document.getElementById('sstvMode').value;
-        cropper = new Cropper(cropperImage, {
-            // --- NEW MATH: Exact pixel ratio, no 4:3 stretching ---
-            aspectRatio: SSTV_MODES[mode].w / (SSTV_MODES[mode].h - (TOP_BAR + BTM_BAR)),
-            viewMode: 1, 
-            background: false, 
-            crop: updateSSTVPreview
-        });
-        transmitBtn.disabled = false;
-    }
+        initCropperV2(event.target.result);
+        dom.transmitBtn.disabled = false;
+    };
     reader.readAsDataURL(file);
 });
 
-// Unified Event Delegation
+// Unified Event Delegation for Transmitter controls
 document.querySelector('.controls').addEventListener('input', (e) => {
     if (e.target.type === 'file') return;
-    
-    TOP_BAR = parseInt(document.getElementById('topBarSize')?.value || 24);
-    BTM_BAR = parseInt(document.getElementById('bottomBarSize')?.value || 24);
 
-    if ((e.target.id === 'sstvMode' || e.target.id === 'topBarSize' || e.target.id === 'bottomBarSize') && cropper) {
-        const mode = document.getElementById('sstvMode').value;
-        // --- NEW MATH: Exact pixel ratio, no 4:3 stretching ---
-        cropper.setAspectRatio(SSTV_MODES[mode].w / (SSTV_MODES[mode].h - (TOP_BAR + BTM_BAR)));
+    TOP_BAR = parseInt(dom.topBarSize?.value || 24, 10);
+    BTM_BAR = parseInt(dom.bottomBarSize?.value || 24, 10);
+
+    if (e.target.id === 'sstvMode' || e.target.id === 'topBarSize' || e.target.id === 'bottomBarSize') {
+        if (cropperSelection) {
+            cropperSelection.aspectRatio = getTargetAspectRatio();
+            queueMicrotask(() => refreshCroppedCanvas());
+        }
     }
-    
+
     updateSSTVPreview();
 });
 
 function getMaidenhead(lat, lon) {
-    lon += 180; lat += 90;
-    const upper = "ABCDEFGHIJKLMNOPQR", lower = "abcdefghijklmnopqrstuvwx";
+    lon += 180;
+    lat += 90;
+    const upper = 'ABCDEFGHIJKLMNOPQR', lower = 'abcdefghijklmnopqrstuvwx';
     let grid = upper[Math.floor(lon / 20)] + upper[Math.floor(lat / 10)];
-    lon %= 20; lat %= 10;
-    grid += Math.floor(lon / 2) + "" + Math.floor(lat / 1);
-    lon %= 2; lat %= 1;
+    lon %= 20;
+    lat %= 10;
+    grid += Math.floor(lon / 2) + '' + Math.floor(lat / 1);
+    lon %= 2;
+    lat %= 1;
     grid += lower[Math.floor(lon * 12)] + lower[Math.floor(lat * 24)];
     return grid;
 }
@@ -218,429 +443,453 @@ function startWipeAnimation() {
 function stopWipeAnimation() {
     cancelAnimationFrame(wipeAnimationId);
     wipeAnimationId = null;
-    ctx.drawImage(offscreenCanvas, 0, 0); // Restore pristine image instantly
+    ctx.drawImage(offscreenCanvas, 0, 0);
 }
 
 function wipeAnimation() {
-    // Smoothly catch the animation up to the Python backend's progress
     animProgress += (animTargetProgress - animProgress) * 0.1;
     if (animProgress > 1) animProgress = 1;
 
-    const wipeY = canvas.height * animProgress;
+    const wipeY = dom.canvas.height * animProgress;
 
-    // 1. Draw the full dimmed/desaturated image as the background
     ctx.drawImage(dimCanvas, 0, 0);
 
-    // 2. Slice the bright, full-color image perfectly over the top
     if (wipeY > 0) {
-        ctx.drawImage(offscreenCanvas,
-            0, 0, canvas.width, wipeY,  // The source slice coordinates
-            0, 0, canvas.width, wipeY   // The destination coordinates
+        ctx.drawImage(
+            offscreenCanvas,
+            0, 0, dom.canvas.width, wipeY,
+            0, 0, dom.canvas.width, wipeY
         );
     }
 
-    // 3. Draw a glowing green scanline on the leading edge
-    ctx.fillStyle = "rgba(0, 255, 100, 0.8)";
-    ctx.fillRect(0, wipeY, canvas.width, 2);
+    ctx.fillStyle = 'rgba(0, 255, 100, 0.8)';
+    ctx.fillRect(0, wipeY, dom.canvas.width, 2);
 
     wipeAnimationId = requestAnimationFrame(wipeAnimation);
 }
 
-// --- UPDATED HARDWARE GPS LOGIC ---
-document.getElementById('getLocationBtn').addEventListener('click', async () => {
-    const statusMsg = document.getElementById('locationStatus');
-    const btn = document.getElementById('getLocationBtn');
-    const originalText = btn.innerText;
-    
-    statusMsg.innerText = "Querying Ublox GPS...";
-    statusMsg.style.color = "orange";
-    btn.disabled = true;
-    btn.innerText = "Scanning satellites...";
+// --- HARDWARE GPS LOGIC ---
+dom.getLocationBtn.addEventListener('click', async () => {
+    const originalText = dom.getLocationBtn.innerText;
+
+    dom.locationStatus.innerText = 'Querying Ublox GPS...';
+    dom.locationStatus.style.color = 'orange';
+    dom.getLocationBtn.disabled = true;
+    dom.getLocationBtn.innerText = 'Scanning satellites...';
 
     try {
         const response = await fetch('/gps');
         const data = await response.json();
 
-        if (data.status === "success") {
-            // Send the Ublox coordinates into your existing Maidenhead math function
+        if (data.status === 'success') {
             const fullGrid = getMaidenhead(data.lat, data.lon);
-            const fourCharGrid = fullGrid.substring(0, 4);
-            
-            document.getElementById('gridOverride').value = fourCharGrid;
-            statusMsg.innerText = "Hardware GPS Grid locked!";
-            statusMsg.style.color = "#4caf50";
+            dom.gridOverride.value = fullGrid.substring(0, 4);
+            dom.locationStatus.innerText = 'Hardware GPS Grid locked!';
+            dom.locationStatus.style.color = '#4caf50';
             updateSSTVPreview();
         } else {
-            statusMsg.innerText = "GPS Error: " + data.message;
-            statusMsg.style.color = "red";
+            dom.locationStatus.innerText = 'GPS Error: ' + data.message;
+            dom.locationStatus.style.color = 'red';
         }
     } catch (err) {
-        statusMsg.innerText = "Server Error: Could not reach backend.";
-        statusMsg.style.color = "red";
+        dom.locationStatus.innerText = 'Server Error: Could not reach backend.';
+        dom.locationStatus.style.color = 'red';
     }
 
-    btn.disabled = false;
-    btn.innerText = originalText;
+    dom.getLocationBtn.disabled = false;
+    dom.getLocationBtn.innerText = originalText;
 });
 
-document.getElementById('fillRigMsgBtn').addEventListener('click', () => {
-    document.getElementById('bottomMessage').value = "Yaesu FTX-1 Mobile";
-    updateSSTVPreview(); 
+dom.fillRigMsgBtn.addEventListener('click', () => {
+    dom.bottomMessage.value = 'Yaesu FTX-1 Mobile';
+    updateSSTVPreview();
 });
 
-document.getElementById('pollPowerBtn').addEventListener('click', async () => {
-    const btn = document.getElementById('pollPowerBtn');
-    const originalText = btn.innerText;
-    
-    btn.innerText = "Polling...";
-    btn.disabled = true;
+dom.pollPowerBtn.addEventListener('click', async () => {
+    const originalText = dom.pollPowerBtn.innerText;
+
+    dom.pollPowerBtn.innerText = 'Polling...';
+    dom.pollPowerBtn.disabled = true;
 
     try {
         const response = await fetch('/power');
         const data = await response.json();
 
-        if (data.status === "success") {
-            document.getElementById('powerLevel').value = `${data.power}`;
+        if (data.status === 'success') {
+            dom.powerLevel.value = `${data.power}`;
             updateSSTVPreview();
         } else {
-            alert("Radio Error: " + data.message);
+            alert('Radio Error: ' + data.message);
         }
     } catch (err) {
-        alert("Server Error: Could not reach the backend to poll power.");
+        alert('Server Error: Could not reach the backend to poll power.');
     }
 
-    btn.innerText = originalText;
-    btn.disabled = false;
+    dom.pollPowerBtn.innerText = originalText;
+    dom.pollPowerBtn.disabled = false;
 });
 
-useOverlayCheckbox.addEventListener('change', (e) => {
-    document.getElementById('overlayControls').style.display = e.target.checked ? "flex" : "none";
+dom.useOverlay.addEventListener('change', (e) => {
+    dom.overlayControls.style.display = e.target.checked ? 'flex' : 'none';
     updateSSTVPreview();
 });
 
-document.getElementById('overlayUpload').addEventListener('change', (e) => {
+dom.overlayUpload.addEventListener('change', (e) => {
     const file = e.target.files[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = (event) => {
         overlayImage = new Image();
-        overlayImage.onload = () => { pipX = null; pipY = null; updateSSTVPreview(); }
+        overlayImage.onload = () => {
+            pipX = null;
+            pipY = null;
+            updateSSTVPreview();
+        };
         overlayImage.src = event.target.result;
-    }
+    };
     reader.readAsDataURL(file);
 });
 
 function getMousePos(cvs, evt) {
     const rect = cvs.getBoundingClientRect();
-    return { x: (evt.clientX - rect.left) * (cvs.width / rect.width), y: (evt.clientY - rect.top) * (cvs.height / rect.height) };
+    return {
+        x: (evt.clientX - rect.left) * (cvs.width / rect.width),
+        y: (evt.clientY - rect.top) * (cvs.height / rect.height)
+    };
 }
 
-canvas.addEventListener('mousedown', (e) => {
-    if (!useOverlayCheckbox.checked || !overlayImage) return;
-    const pos = getMousePos(canvas, e);
+dom.canvas.addEventListener('mousedown', (e) => {
+    if (!dom.useOverlay.checked || !overlayImage) return;
+    const pos = getMousePos(dom.canvas, e);
     if (pos.x >= pipX && pos.x <= pipX + pipWidth && pos.y >= pipY && pos.y <= pipY + pipHeight) {
-        isDraggingPiP = true; dragOffsetX = pos.x - pipX; dragOffsetY = pos.y - pipY;
-        canvas.style.cursor = 'grabbing';
+        isDraggingPiP = true;
+        dragOffsetX = pos.x - pipX;
+        dragOffsetY = pos.y - pipY;
+        dom.canvas.style.cursor = 'grabbing';
     }
 });
 
-canvas.addEventListener('mousemove', (e) => {
-    if (!useOverlayCheckbox.checked || !overlayImage) return;
-    const pos = getMousePos(canvas, e);
-    
+dom.canvas.addEventListener('mousemove', (e) => {
+    if (!dom.useOverlay.checked || !overlayImage) return;
+    const pos = getMousePos(dom.canvas, e);
+
     if (pos.x >= pipX && pos.x <= pipX + pipWidth && pos.y >= pipY && pos.y <= pipY + pipHeight) {
-        if (!isDraggingPiP) canvas.style.cursor = 'grab';
-    } else { if (!isDraggingPiP) canvas.style.cursor = 'default'; }
+        if (!isDraggingPiP) dom.canvas.style.cursor = 'grab';
+    } else if (!isDraggingPiP) {
+        dom.canvas.style.cursor = 'default';
+    }
 
     if (isDraggingPiP) {
-        const mode = document.getElementById('sstvMode').value;
-        pipX = pos.x - dragOffsetX; pipY = pos.y - dragOffsetY;
-        
+        const mode = dom.sstvMode.value;
+        pipX = pos.x - dragOffsetX;
+        pipY = pos.y - dragOffsetY;
+
         if (pipX < 0) pipX = 0;
         if (pipX + pipWidth > SSTV_MODES[mode].w) pipX = SSTV_MODES[mode].w - pipWidth;
         if (pipY < TOP_BAR) pipY = TOP_BAR;
         if (pipY + pipHeight > SSTV_MODES[mode].h - BTM_BAR) pipY = SSTV_MODES[mode].h - BTM_BAR - pipHeight;
-        
+
         updateSSTVPreview();
     }
 });
 
-window.addEventListener('mouseup', () => { isDraggingPiP = false; canvas.style.cursor = 'default'; });
+window.addEventListener('mouseup', () => {
+    isDraggingPiP = false;
+    dom.canvas.style.cursor = 'default';
+});
 
 function updateSSTVPreview() {
-    const mode = document.getElementById('sstvMode').value;
+    const mode = dom.sstvMode.value;
     const targetW = SSTV_MODES[mode].w;
     const targetH = SSTV_MODES[mode].h;
     const innerH = targetH - (TOP_BAR + BTM_BAR);
 
-    canvas.width = targetW; canvas.height = targetH;
-
-    if (cropper) {
-        // Force the image to physically stretch to targetW and innerH
-        ctx.drawImage(cropper.getCroppedCanvas({ width: targetW, height: innerH }), 0, TOP_BAR, targetW, innerH);
-    } else {
-        ctx.fillStyle = "#222"; ctx.fillRect(0, TOP_BAR, targetW, innerH);
-        ctx.font = "bold 20px Arial"; ctx.fillStyle = "#555";
-        ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText("NO IMAGE LOADED", targetW / 2, targetH / 2);
-        ctx.textAlign = "left";
+    if (dom.canvas.width !== targetW || dom.canvas.height !== targetH) {
+        dom.canvas.width = targetW;
+        dom.canvas.height = targetH;
     }
 
-    ctx.fillStyle = "black";
+    if (cachedCroppedCanvas) {
+        ctx.drawImage(cachedCroppedCanvas, 0, TOP_BAR, targetW, innerH);
+    } else if (cropper) {
+        ctx.fillStyle = '#222';
+        ctx.fillRect(0, TOP_BAR, targetW, innerH);
+    } else {
+        ctx.fillStyle = '#222';
+        ctx.fillRect(0, TOP_BAR, targetW, innerH);
+        ctx.font = 'bold 20px Arial';
+        ctx.fillStyle = '#555';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('NO IMAGE LOADED', targetW / 2, targetH / 2);
+        ctx.textAlign = 'left';
+    }
+
+    ctx.fillStyle = 'black';
     ctx.fillRect(0, 0, targetW, TOP_BAR);
     ctx.fillRect(0, targetH - BTM_BAR, targetW, BTM_BAR);
 
     // Format Top Bar Text
     ctx.font = `bold ${Math.floor(TOP_BAR * 0.85)}px Arial`;
-    ctx.textBaseline = "middle";
+    ctx.textBaseline = 'middle';
 
-    const theirs = document.getElementById('theirCall')?.value.trim().toUpperCase() || "";
-    const mine = document.getElementById('myCall')?.value.trim().toUpperCase() || "";
-    const callColor = document.getElementById('callColor')?.value || "#ffffff";
-    
-    let callText = "";
-    if (theirs && mine) {
-        callText = `${theirs} de ${mine}`;
-    } else if (mine) {
-        callText = mine;
-    } else if (theirs) {
-        callText = theirs;
+    const theirs = dom.theirCall?.value.trim().toUpperCase() || '';
+    const mine = dom.myCall?.value.trim().toUpperCase() || '';
+    const callColor = dom.callColor?.value || '#ffffff';
+
+    let callText = '';
+    if (theirs && mine) callText = `${theirs} de ${mine}`;
+    else if (mine) callText = mine;
+    else if (theirs) callText = theirs;
+
+    if (callText) {
+        ctx.fillStyle = callColor;
+        ctx.fillText(callText, 10, TOP_BAR / 2);
     }
 
-    if (callText) { 
-        ctx.fillStyle = callColor; 
-        ctx.fillText(callText, 10, TOP_BAR / 2); 
-    }
+    const msg = dom.message?.value.trim() || '';
+    const msgColor = dom.msgColor?.value || '#ffff00';
 
-    const msg = document.getElementById('message')?.value.trim() || "";
-    const msgColor = document.getElementById('msgColor')?.value || "#ffff00";
-    
-    if (msg) { 
-        ctx.fillStyle = msgColor; 
-        ctx.fillText(msg, targetW - ctx.measureText(msg).width - 10, TOP_BAR / 2); 
+    if (msg) {
+        ctx.fillStyle = msgColor;
+        ctx.fillText(msg, targetW - ctx.measureText(msg).width - 10, TOP_BAR / 2);
     }
 
     // Format Bottom Bar Text
     ctx.font = `bold ${Math.floor(BTM_BAR * 0.85)}px Arial`;
-    
-    // --- NEW: Change the baseline from middle to bottom ---
-    ctx.textBaseline = "bottom"; 
-    
-    const btmColor = document.getElementById('btmColor')?.value || "#ffffff";
-    ctx.fillStyle = btmColor; 
+    ctx.textBaseline = 'bottom';
+    ctx.fillStyle = dom.btmColor?.value || '#ffffff';
 
-    const btmMsg = document.getElementById('bottomMessage')?.value.trim() || "";
-    const gridVal = document.getElementById('gridOverride')?.value.trim() || "";
-    const pwrVal = document.getElementById('powerLevel')?.value.trim() || "";
-    
-    const bottomParts = [btmMsg, gridVal, pwrVal].filter(Boolean);
-    const bottomText = bottomParts.join(" | ");
+    const btmMsg = dom.bottomMessage?.value.trim() || '';
+    const gridVal = dom.gridOverride?.value.trim() || '';
+    const pwrVal = dom.powerLevel?.value.trim() || '';
+    const bottomText = [btmMsg, gridVal, pwrVal].filter(Boolean).join(' | ');
 
     if (bottomText) {
         const btmWidth = ctx.measureText(bottomText).width;
-        
-        // Pin the text precisely to the bottom of the image, minus a tiny 10% margin
-        // This physically shoves the text up, eating that dead black space!
         ctx.fillText(bottomText, (targetW - btmWidth) / 2, targetH - (BTM_BAR * 0.1));
     }
 
-    if (useOverlayCheckbox?.checked && overlayImage) {
-        const sizeRatio = parseFloat(document.getElementById('pipSize')?.value || 0.30);
-        
-        pipWidth = targetW * sizeRatio; 
+    if (dom.useOverlay?.checked && overlayImage) {
+        const sizeRatio = parseFloat(dom.pipSize?.value || 0.30);
+
+        pipWidth = targetW * sizeRatio;
         pipHeight = (overlayImage.height / overlayImage.width) * pipWidth;
-        
+
         if (pipX === null || pipY === null) {
-            pipX = targetW - pipWidth - 10; pipY = targetH - BTM_BAR - pipHeight - 25; 
+            pipX = targetW - pipWidth - 10;
+            pipY = targetH - BTM_BAR - pipHeight - 25;
         } else {
-            // Keep PiP from getting swallowed if you expand the bars
+            if (pipX < 0) pipX = 0;
+            if (pipX + pipWidth > targetW) pipX = targetW - pipWidth;
             if (pipY < TOP_BAR) pipY = TOP_BAR;
             if (pipY + pipHeight > targetH - BTM_BAR) pipY = targetH - BTM_BAR - pipHeight;
         }
 
-        ctx.fillStyle = "white"; ctx.fillRect(pipX - 2, pipY - 2, pipWidth + 4, pipHeight + 4);
+        ctx.fillStyle = 'white';
+        ctx.fillRect(pipX - 2, pipY - 2, pipWidth + 4, pipHeight + 4);
         ctx.drawImage(overlayImage, pipX, pipY, pipWidth, pipHeight);
 
-        const rsv = `${document.getElementById('rsvR')?.value || "5"}${document.getElementById('rsvS')?.value || "9"}${document.getElementById('rsvV')?.value || "5"}`;
-        const rsvPosition = document.getElementById('rsvPosition')?.value || "below";
-        const rsvColor = document.getElementById('rsvColor')?.value || "#ffff00";
+        const rsv = `${dom.rsvR?.value || '5'}${dom.rsvS?.value || '9'}${dom.rsvV?.value || '5'}`;
+        const rsvPosition = dom.rsvPosition?.value || 'below';
+        const rsvColor = dom.rsvColor?.value || '#ffff00';
         const replyText = `RSV: ${rsv}`;
 
-        let textY = rsvPosition === "above" ? pipY - 12 : pipY + pipHeight + 14;
+        const textY = rsvPosition === 'above' ? pipY - 12 : pipY + pipHeight + 14;
 
-        ctx.font = `bold 16px Arial`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.lineWidth = 4; ctx.strokeStyle = "black";
-        
+        ctx.font = 'bold 16px Arial';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = 'black';
+
         ctx.strokeText(replyText, pipX + (pipWidth / 2), textY);
-        ctx.fillStyle = rsvColor; 
+        ctx.fillStyle = rsvColor;
         ctx.fillText(replyText, pipX + (pipWidth / 2), textY);
-        
-        ctx.textAlign = "left"; 
+        ctx.textAlign = 'left';
     }
 
     if (mode.includes('bw')) {
-        // Grab every pixel currently on the canvas
         const imageData = ctx.getImageData(0, 0, targetW, targetH);
         const data = imageData.data;
-        
-        // Loop through the pixels (which are stored as R, G, B, Alpha)
+
         for (let i = 0; i < data.length; i += 4) {
-            // Calculate the true luminance of the pixel
             const gray = data[i] * 0.2126 + data[i + 1] * 0.7152 + data[i + 2] * 0.0722;
-            
-            // Set Red, Green, and Blue to the gray value
-            data[i] = gray;     
-            data[i + 1] = gray; 
-            data[i + 2] = gray; 
+            data[i] = gray;
+            data[i + 1] = gray;
+            data[i + 2] = gray;
         }
-        
-        // Paint the grayscale pixels back onto the canvas
+
         ctx.putImageData(imageData, 0, 0);
     }
 }
 
-function resetTransmitUI(message, color) {
-    transmitBtn.disabled = false;
-    cancelBtn.disabled = true;
-    cancelBtn.style.backgroundColor = "#555";
-    document.getElementById('statusMsg').innerText = message || "";
-    document.getElementById('statusMsg').style.color = color || "#4caf50";
-    if (statusPollInterval) clearInterval(statusPollInterval); 
+function resetTransmitUI(message, color, autoClearMs = 0) {
+    dom.transmitBtn.disabled = false;
+    dom.cancelBtn.disabled = true;
+    dom.cancelBtn.style.backgroundColor = '#555';
+    dom.statusMsg.innerText = message || '';
+    dom.statusMsg.style.color = color || '#4caf50';
+
+    if (statusPollTimeout) {
+        clearTimeout(statusPollTimeout);
+        statusPollTimeout = null;
+    }
+    if (statusMsgClearTimeout) {
+        clearTimeout(statusMsgClearTimeout);
+        statusMsgClearTimeout = null;
+    }
+    if (autoClearMs > 0) {
+        statusMsgClearTimeout = setTimeout(() => {
+            dom.statusMsg.innerText = '';
+        }, autoClearMs);
+    }
 }
 
-transmitBtn.addEventListener('click', async () => {
-    transmitBtn.disabled = true;
-    cancelBtn.disabled = false;
-    cancelBtn.style.backgroundColor = "#f44336"; 
-    
-    // Setup the Memory Canvases for the Wipe Animation
-    offscreenCanvas.width = canvas.width; offscreenCanvas.height = canvas.height;
-    offscreenCtx.drawImage(canvas, 0, 0);
-    dimCanvas.width = canvas.width; dimCanvas.height = canvas.height;
-    dimCtx.drawImage(canvas, 0, 0);
-    
-    // Manually desaturate and darken the dimCanvas pixels
+async function pollTransmitStatus() {
+    try {
+        const statRes = await fetch('/status');
+        const statData = await statRes.json();
+
+        if (statData.state === 'encoding') {
+            dom.statusMsg.innerText = 'Encoding Audio...';
+        } else if (statData.state === 'transmitting') {
+            dom.statusMsg.innerText = 'Broadcasting Image...';
+            animTargetProgress = statData.progress;
+            if (!wipeAnimationId) startWipeAnimation();
+        } else if (statData.state === 'cw') {
+            dom.statusMsg.innerText = 'Transmitting CW ID...';
+            animTargetProgress = 1.0;
+        } else if (statData.state === 'idle') {
+            animTargetProgress = 1.0;
+            stopWipeAnimation();
+
+            if (statData.last_result === 'error') {
+                resetTransmitUI(`TX Error: ${statData.error || 'Unknown hardware error'}`, 'red');
+            } else if (statData.last_result === 'cancelled') {
+                resetTransmitUI('Transmission Cancelled.', 'orange', 4000);
+            } else {
+                resetTransmitUI('Transmission Complete!', '#4caf50', 4000);
+            }
+            return;
+        }
+    } catch (err) {
+        // Retry on transient fetch blip
+    }
+
+    statusPollTimeout = setTimeout(pollTransmitStatus, 500);
+}
+
+dom.transmitBtn.addEventListener('click', async () => {
+    if (pendingCropPromise) {
+        await pendingCropPromise;
+    }
+
+    dom.transmitBtn.disabled = true;
+    dom.cancelBtn.disabled = false;
+    dom.cancelBtn.style.backgroundColor = '#f44336';
+
+    if (statusMsgClearTimeout) {
+        clearTimeout(statusMsgClearTimeout);
+        statusMsgClearTimeout = null;
+    }
+
+    // Prepare offscreen canvases for the wipe animation
+    offscreenCanvas.width = dom.canvas.width;
+    offscreenCanvas.height = dom.canvas.height;
+    offscreenCtx.drawImage(dom.canvas, 0, 0);
+    dimCanvas.width = dom.canvas.width;
+    dimCanvas.height = dom.canvas.height;
+    dimCtx.drawImage(dom.canvas, 0, 0);
+
     const imgData = dimCtx.getImageData(0, 0, dimCanvas.width, dimCanvas.height);
     const data = imgData.data;
     for (let i = 0; i < data.length; i += 4) {
-        const gray = data[i] * 0.2126 + data[i+1] * 0.7152 + data[i+2] * 0.0722;
-        data[i] = (data[i] * 0.3) + (gray * 0.2);     // Crush Red
-        data[i+1] = (data[i+1] * 0.3) + (gray * 0.2); // Crush Green
-        data[i+2] = (data[i+2] * 0.3) + (gray * 0.2); // Crush Blue
+        const gray = data[i] * 0.2126 + data[i + 1] * 0.7152 + data[i + 2] * 0.0722;
+        data[i] = (data[i] * 0.3) + (gray * 0.2);
+        data[i + 1] = (data[i + 1] * 0.3) + (gray * 0.2);
+        data[i + 2] = (data[i + 2] * 0.3) + (gray * 0.2);
     }
     dimCtx.putImageData(imgData, 0, 0);
 
-    document.getElementById('statusMsg').innerText = "Encoding Audio...";
-    document.getElementById('statusMsg').style.color = "#4caf50";
-    
-    const base64Data = canvas.toDataURL('image/png').split(',')[1];
-    const theirs = document.getElementById('theirCall').value.trim().toUpperCase();
-    const mine = document.getElementById('myCall').value.trim().toUpperCase();
+    dom.statusMsg.innerText = 'Encoding Audio...';
+    dom.statusMsg.style.color = '#4caf50';
+
+    const base64Data = dom.canvas.toDataURL('image/png').split(',')[1];
+    const theirs = dom.theirCall.value.trim().toUpperCase();
+    const mine = dom.myCall.value.trim().toUpperCase();
     const cwCallsign = theirs ? `${theirs} DE ${mine}` : mine;
 
     try {
         const response = await fetch('/transmit', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ 
-                image_base64: base64Data, 
-                mode: document.getElementById('sstvMode').value,
-                callsign: cwCallsign 
+            body: JSON.stringify({
+                image_base64: base64Data,
+                mode: dom.sstvMode.value,
+                callsign: cwCallsign
             })
         });
         const result = await response.json();
-        
-        if (result.status === "success") {
-            // Poll twice a second to keep the animation incredibly tight
-            statusPollInterval = setInterval(async () => {
-                try {
-                    const statRes = await fetch('/status');
-                    const statData = await statRes.json();
-                    
-                    if (statData.state === "encoding") {
-                        document.getElementById('statusMsg').innerText = "Encoding Audio...";
-                    } 
-                    else if (statData.state === "transmitting") {
-                        document.getElementById('statusMsg').innerText = "Broadcasting Image...";
-                        animTargetProgress = statData.progress;
-                        if (!wipeAnimationId) startWipeAnimation();
-                    } 
-                    else if (statData.state === "cw") {
-                        document.getElementById('statusMsg').innerText = "Transmitting CW ID...";
-                        animTargetProgress = 1.0; 
-                    } 
-                    else if (statData.state === "idle") {
-                        animTargetProgress = 1.0; 
-                        stopWipeAnimation();
-                        resetTransmitUI("Transmission Complete!", "#4caf50");
-                        setTimeout(() => document.getElementById('statusMsg').innerText = "", 4000);
-                    }
-                } catch (err) {}
-            }, 500);
-        } else { 
-            resetTransmitUI("Server Error: " + result.message, "red"); 
+
+        if (response.ok && result.status === 'success') {
+            statusPollTimeout = setTimeout(pollTransmitStatus, 250);
+        } else {
+            resetTransmitUI('Server Error: ' + (result.message || response.statusText), 'red');
         }
-    } catch (err) { 
-        resetTransmitUI("Error initiating transmission.", "red"); 
+    } catch (err) {
+        resetTransmitUI('Error initiating transmission.', 'red');
     }
 });
 
-cancelBtn.addEventListener('click', async () => {
-    cancelBtn.disabled = true;
-    cancelBtn.style.backgroundColor = "#555";
-    document.getElementById('statusMsg').innerText = "Halting Transmission...";
-    document.getElementById('statusMsg').style.color = "orange";
+dom.cancelBtn.addEventListener('click', async () => {
+    dom.cancelBtn.disabled = true;
+    dom.cancelBtn.style.backgroundColor = '#555';
+    dom.statusMsg.innerText = 'Halting Transmission...';
+    dom.statusMsg.style.color = 'orange';
 
     try {
         await fetch('/cancel', { method: 'POST' });
     } catch (err) {
-        alert("Could not communicate with the server to cancel!");
-        resetTransmitUI("Cancel failed. Check terminal.", "red");
+        alert('Could not communicate with the server to cancel!');
+        resetTransmitUI('Cancel failed. Check terminal.', 'red');
     }
 });
 
 // --- ONE-CLICK SEND RX IMAGE TO PIP OVERLAY ---
-document.getElementById('useAsPipBtn')?.addEventListener('click', () => {
+dom.useAsPipBtn?.addEventListener('click', () => {
     if (renderedLineCount === 0) {
-        alert("No received image on canvas yet!");
+        alert('No received image on canvas yet!');
         return;
     }
 
-    const rxCanvas = document.getElementById('rxCanvas');
-    const dataUrl = rxCanvas.toDataURL('image/png');
-
+    const dataUrl = dom.rxCanvas.toDataURL('image/png');
     overlayImage = new Image();
     overlayImage.onload = () => {
-        // Reset PiP coordinates so it snaps cleanly to the bottom-right corner
         pipX = null;
         pipY = null;
 
-        // Enable the Reply Overlay checkbox and reveal the RSV controls
-        useOverlayCheckbox.checked = true;
-        document.getElementById('overlayControls').style.display = "flex";
+        dom.useOverlay.checked = true;
+        dom.overlayControls.style.display = 'flex';
 
-        // Re-render the Transmitter preview canvas with the new PiP
         updateSSTVPreview();
-
-        // Automatically switch to the Transmitter tab
         document.querySelector('.tab-btn[data-target="transmit-tab"]')?.click();
     };
     overlayImage.src = dataUrl;
 });
 
 // --- ONE-CLICK DOWNLOAD RX IMAGE AS PNG ---
-document.getElementById('downloadRxBtn')?.addEventListener('click', () => {
+dom.downloadRxBtn?.addEventListener('click', () => {
     if (renderedLineCount === 0) {
-        alert("No received image on canvas yet!");
+        alert('No received image on canvas yet!');
         return;
     }
 
-    const rxCanvas = document.getElementById('rxCanvas');
     const link = document.createElement('a');
-    const modeText = document.getElementById('rxModeText').innerText.replace('MODE: ', '').trim().replace(/\s+/g, '_');
+    const modeText = dom.rxModeText.innerText.replace('MODE: ', '').trim().replace(/\s+/g, '_');
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    
+
     link.download = `SSTV_RX_${modeText}_${timestamp}.png`;
-    link.href = rxCanvas.toDataURL('image/png');
+    link.href = dom.rxCanvas.toDataURL('image/png');
     link.click();
 });
