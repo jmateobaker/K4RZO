@@ -3,9 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <title>SSTV Transmit Console</title>
-    <link href="/static/cropper.min.css" rel="stylesheet">
-    <script src="/static/cropper.min.js"></script>
-    <link rel="stylesheet" href="/static/style.css?v=2">
+    <script src="/static/cropper.min.js?v=2.3.1"></script>
+    <link rel="stylesheet" href="/static/style.css?v=3">
 </head>
 <body>
     <div class="tab-nav">
@@ -32,14 +31,14 @@
                         <option value="robot36">Robot 36 (320x240)</option>
                         <option value="robot8bw">Robot 8 BW (160x120)</option>
                         <option value="robot24bw">Robot 24 BW (320x240)</option>
-                        <option value="pasokonp3">Pasokon P3 (320x496)</option>
+                        <option value="pasokonp3">Pasokon P3 (640x496)</option>
                         <option value="pasokonp5">Pasokon P5 (640x496)</option>
                         <option value="pasokonp7">Pasokon P7 (640x496)</option>
                         <option value="pd90">PD-90 (320x256)</option>
-                        <option value="pd120">PD-120 (640x480)</option>
-                        <option value="pd160">PD-160 (512x384)</option>
-                        <option value="pd180">PD-180 (640x480)</option>
-                        <option value="pd240">PD-240 (640x480)</option>
+                        <option value="pd120">PD-120 (640x496)</option>
+                        <option value="pd160">PD-160 (512x400)</option>
+                        <option value="pd180">PD-180 (640x496)</option>
+                        <option value="pd240">PD-240 (640x496)</option>
                         <option value="pd290">PD-290 (800x616)</option>
                         <option value="wraasesc2120">Wraase SC-2120 (320x256)</option>
                         <option value="wraasesc2180">Wraase SC-2180 (512x256)</option>
@@ -148,8 +147,8 @@
                     <div id="cropPlaceholder" style="width: 100%; height: 256px; background: #222; display: flex; align-items: center; justify-content: center; color: #555; font-weight: bold; font-size: 20px;">
                         WAITING FOR SOURCE IMAGE
                     </div>
-                    <div style="width: 100%; max-height: 400px; display: flex; justify-content: center;">
-                        <img id="cropperImage" style="max-width: 100%; max-height: 400px; display: none;">
+                    <div id="cropperContainer" style="display: none;">
+                        <img id="cropperImage" alt="Source image to crop" style="display: none;">
                     </div>
                 </div>
                 <div class="visual-panel">
@@ -190,6 +189,6 @@
         </div>
     </div>
 
-    <script src="/static/script.js?v=16"></script>
+    <script src="/static/script.js?v=18"></script>
 </body>
 </html>
