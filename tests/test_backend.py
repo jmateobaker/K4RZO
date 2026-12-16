@@ -11,7 +11,7 @@ from PIL import Image
 
 os.environ["K4RZO_DISABLE_AUDIO"] = "1"
 
-import hardware
+import hardware as hardware
 import main as app_main
 from dsp import generate_cw
 from sstv_rx import SSTVReceiver
